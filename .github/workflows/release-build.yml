@@ -74,19 +74,132 @@ jobs:
             -Destination artifacts/packages/${{ matrix.package_name }} `
             -Force
 
-      - name: Package macOS app bundle
+      - name: Import Apple signing certificate
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          required_vars=(
+            APPLE_CERTIFICATE_BASE64
+            APPLE_CERTIFICATE_PASSWORD
+            APPLE_KEYCHAIN_PASSWORD
+            APPLE_TEAM_ID
+            APPLE_ID
+            APPLE_APP_SPECIFIC_PASSWORD
+          )
+
+          for var in "${required_vars[@]}"; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required GitHub secret: $var"
+              exit 1
+            fi
+          done
+
+          certificate_path="$RUNNER_TEMP/developer-id-application.p12"
+          keychain_path="$RUNNER_TEMP/localnetviewer-signing.keychain-db"
+          notary_profile="LocalNetViewer-notary"
+
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$certificate_path"
+
+          security create-keychain -p "$APPLE_KEYCHAIN_PASSWORD" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$APPLE_KEYCHAIN_PASSWORD" "$keychain_path"
+          security import "$certificate_path" \
+            -k "$keychain_path" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12
+          security list-keychains -d user -s "$keychain_path"
+          security default-keychain -d user -s "$keychain_path"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$APPLE_KEYCHAIN_PASSWORD" \
+            "$keychain_path"
+
+          signing_identity="$(security find-identity -v -p codesigning "$keychain_path" | awk '/Developer ID Application/ { print $2; exit }')"
+
+          if [ -z "$signing_identity" ]; then
+            echo "::error::No Developer ID Application identity found in imported certificate."
+            security find-identity -v -p codesigning "$keychain_path"
+            exit 1
+          fi
+
+          xcrun notarytool store-credentials "$notary_profile" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --keychain "$keychain_path"
+
+          {
+            echo "APPLE_KEYCHAIN_PATH=$keychain_path"
+            echo "APPLE_NOTARY_PROFILE=$notary_profile"
+            echo "APPLE_SIGNING_IDENTITY=$signing_identity"
+          } >> "$GITHUB_ENV"
+
+      - name: Package, sign, and notarize macOS app bundle
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           bundle="artifacts/bundle/LocalNetViewer.app"
+          entitlements="packaging/macos/LocalNetViewer.entitlements"
+          notary_zip="$RUNNER_TEMP/LocalNetViewer-notary.zip"
+
+          rm -rf "$bundle" "$notary_zip"
           mkdir -p "$bundle/Contents/MacOS"
           cp -R "artifacts/publish/${{ matrix.runtime }}/." "$bundle/Contents/MacOS/"
           cp packaging/macos/Info.plist "$bundle/Contents/Info.plist"
           printf 'APPL????' > "$bundle/Contents/PkgInfo"
+
+          if [ ! -f "$bundle/Contents/MacOS/LocalNetViewer.App" ]; then
+            echo "::error::Expected app host was not published: $bundle/Contents/MacOS/LocalNetViewer.App"
+            exit 1
+          fi
+
           chmod +x "$bundle/Contents/MacOS/LocalNetViewer.App"
-          codesign --force --deep --sign - "$bundle"
+
+          while IFS= read -r -d '' file_path; do
+            if file "$file_path" | grep -q 'Mach-O'; then
+              codesign \
+                --force \
+                --timestamp \
+                --keychain "$APPLE_KEYCHAIN_PATH" \
+                --sign "$APPLE_SIGNING_IDENTITY" \
+                --options runtime \
+                --entitlements "$entitlements" \
+                "$file_path"
+            fi
+          done < <(find "$bundle/Contents/MacOS" -type f -print0 | sort -z)
+
+          codesign \
+            --force \
+            --timestamp \
+            --keychain "$APPLE_KEYCHAIN_PATH" \
+            --sign "$APPLE_SIGNING_IDENTITY" \
+            --options runtime \
+            --entitlements "$entitlements" \
+            "$bundle"
+
           codesign --verify --deep --strict --verbose=2 "$bundle"
+          ditto -c -k --sequesterRsrc --keepParent "$bundle" "$notary_zip"
+          xcrun notarytool submit "$notary_zip" \
+            --wait \
+            --keychain-profile "$APPLE_NOTARY_PROFILE" \
+            --keychain "$APPLE_KEYCHAIN_PATH"
+          xcrun stapler staple "$bundle"
+          xcrun stapler validate "$bundle"
+          spctl -a -vv --type execute "$bundle"
+
           mkdir -p artifacts/packages
           ditto -c -k --sequesterRsrc --keepParent "$bundle" "artifacts/packages/${{ matrix.package_name }}"
 
@@ -96,6 +209,16 @@ jobs:
           name: ${{ matrix.runtime }}
           path: artifacts/packages/${{ matrix.package_name }}
           if-no-files-found: error
+
+      - name: Delete temporary signing keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -n "${APPLE_KEYCHAIN_PATH:-}" ] && [ -f "$APPLE_KEYCHAIN_PATH" ]; then
+            security delete-keychain "$APPLE_KEYCHAIN_PATH" || true
+          fi
 
   publish-github-release:
     name: Attach artifacts to GitHub Release

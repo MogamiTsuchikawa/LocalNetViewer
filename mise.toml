@@ -1,2 +1,6 @@
 [tools]
 dotnet = "10.0.201"
+
+[tasks.run]
+description = "Run LocalNetViewer"
+run = "dotnet run --project src/LocalNetViewer.App/LocalNetViewer.App.csproj"
